@@ -1,24 +1,45 @@
 # olist-de-capstone
 
-Capstone project for the Data Engineering Fundamentals course: a batch pipeline on the Olist Brazilian e-commerce dataset, from raw CSVs to a star schema in PostgreSQL, orchestrated with Airflow.
+Course workspace and capstone project for Data Engineering Fundamentals: a batch pipeline on the Olist Brazilian e-commerce dataset, from raw CSVs to a star schema in PostgreSQL, orchestrated with Airflow.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
+| `scripts/` | `etl_pipeline.py` (incremental ETL), `validate.py` (validation layer), `make_bad_files.py` (corrupted files to test it), `config.py` (shared settings) |
+| `sql/raw/` | DDL and load script for the raw Olist tables |
+| `sql/staging/` | Raw to staging procedures |
+| `sql/dw/` | Star schema SQL |
+| `homework/week-NN/` | Weekly homework, SQL and Python |
+| `airflow/` | `docker-compose.yaml`, `dags/`, `plugins/`, `config/` |
+| `tests/` | pytest tests |
 | `docs/architecture.md` | Dataset, business question and pipeline output |
-| `sql/source/` | DDL and load script for the raw Olist tables |
-| `sql/dw/` | Star schema DDL (facts and dimensions) |
-| `sql/homework/` | Weekly SQL homework, one file per session (`weekNN_dayN.sql`) |
-| `scripts/` | Python load and transform scripts |
-| `dags/` | Airflow DAGs |
-| `tests/` | Data quality checks |
-| `data/raw/` | Olist CSVs (not committed) |
 
-## Data
+Not committed: `data/` (Olist CSVs in `data/raw/`, results in `data/output/`), `class/` (course material), `notes/`, `practice/` and `logs/`.
 
-Download "Brazilian E-Commerce Public Dataset by Olist" from Kaggle and unzip the 9 CSVs into `data/raw/`. Then load them into the `raw` schema of `olist_dw`:
+## Setup
 
 ```bash
-PGOPTIONS="-c search_path=raw" psql -d olist_dw -f sql/source/00_create_and_load_source_tables.sql
+uv venv --python 3.12 && uv pip install -r requirements.txt
+cp .env.example .env    # then fill in the database credentials
 ```
+
+Download "Brazilian E-Commerce Public Dataset by Olist" from Kaggle and unzip the 9 CSVs into `data/raw/`. Load them into the `raw` schema of `olist_dw`, then create the staging procedures:
+
+```bash
+PGOPTIONS="-c search_path=raw" psql -d olist_dw -f sql/raw/00_create_and_load_source_tables.sql
+psql -d olist_dw -f sql/staging/01_raw_to_staging_procedures.sql
+```
+
+## Run
+
+Run everything from the project root:
+
+```bash
+.venv/bin/python homework/week-08/week8_dw_etl.py   # creates and loads the star schema
+.venv/bin/python scripts/etl_pipeline.py            # incremental load
+.venv/bin/python scripts/validate.py                # validation gates
+.venv/bin/pytest
+```
+
+Airflow: `cd airflow && docker compose up -d` (needs about 4 GB of free RAM).

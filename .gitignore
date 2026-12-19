@@ -219,7 +219,34 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Course: never commit datasets or local editor settings
+# ---------------------------------------------------------------
+# Course workspace: this repo is public, keep these on this machine
+# ---------------------------------------------------------------
+# Teacher's slides and code, class results, private notes, scratch work
+/class/
+/notes/
+/practice/
+
+# Course documents, wherever they end up
+*.ppt
+*.pptx
+*.doc
+*.docx
+*.xls
+*.xlsx
+*.pdf
+*.zip
+
+# Datasets and pipeline output
 data/
 *.csv
+*.parquet
+*.dump
+logs/
+
+# Airflow runtime files
+/airflow/config/airflow.cfg
+
+# Editor settings
 .vscode/
+.idea/
