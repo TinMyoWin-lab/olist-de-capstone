@@ -20,7 +20,7 @@ An order is **late** when it was delivered after the estimated delivery date. On
 ```text
 CSV files -> staging -> dw (star schema)
 ```
-Quality gates check the files, the cleaned rows and the final load. Airflow will run the pipeline every day.
+`scripts/etl_pipeline.py` loads only new rows. Orders and reviews have separate watermarks, because a review arrives days after its order. Quality gates check the files, the cleaned rows and the final load. Airflow will run the pipeline every day.
 
 ## Output of the pipeline
 The star schema in the `dw` schema of PostgreSQL:
@@ -43,6 +43,5 @@ First result, from 96,470 delivered orders:
 Late orders get much lower scores. This shows a link, not proof that lateness is the only cause.
 
 ## Next steps
-- Load `fact_reviews` in `scripts/etl_pipeline.py`. Today only `homework/week-08/week8_dw_etl.py` loads it.
 - Build the Airflow DAG.
 - Build a dashboard with late deliveries by state, seller and month.
