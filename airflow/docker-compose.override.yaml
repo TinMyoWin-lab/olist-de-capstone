@@ -1,0 +1,19 @@
+# Project additions to the official docker-compose.yaml. Docker Compose loads both files.
+# The database settings come from airflow/.env (not committed):
+#   DB_HOST=host.docker.internal   the host machine, seen from a container
+#   DB_PORT, DB_NAME, DB_USER, DB_PASSWORD   same values as the project .env
+x-project: &project
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    - ../scripts:/opt/airflow/project/scripts:ro
+    - ../data:/opt/airflow/project/data:ro
+    - ../logs:/opt/airflow/project/logs
+
+services:
+  airflow-scheduler:
+    <<: *project
+  airflow-dag-processor:
+    <<: *project
+  airflow-worker:
+    <<: *project

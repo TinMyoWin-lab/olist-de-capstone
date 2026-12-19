@@ -42,4 +42,16 @@ Run everything from the project root:
 .venv/bin/pytest
 ```
 
-Airflow: `cd airflow && docker compose up -d` (needs about 4 GB of free RAM).
+### Airflow
+
+```bash
+cd airflow
+docker compose up airflow-init    # first time only
+docker compose up -d              # UI on http://localhost:8080, needs about 4 GB of free RAM
+```
+
+`docker-compose.yaml` is the official file. `docker-compose.override.yaml` adds this project: `scripts/`, `data/` and `logs/` are mounted under `/opt/airflow/project`. The containers read the database settings from `airflow/.env`; use `DB_HOST=host.docker.internal` there to reach PostgreSQL on the host. In a task, run the pipeline with:
+
+```bash
+python /opt/airflow/project/scripts/etl_pipeline.py
+```
