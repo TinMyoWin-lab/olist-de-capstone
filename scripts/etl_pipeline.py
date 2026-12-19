@@ -2,25 +2,28 @@
 etl_pipeline.py · Capstone ETL in pure Python (pandas)
 =====================================================================
 Extract the Olist CSV files, transform and check them with pandas, and load
-staging + the star schema (dims + fact) incrementally.
+staging + the star schema (dims + facts) incrementally.
 
-    EXTRACT    read 6 CSV files
+    EXTRACT    read 7 CSV files
     GATE 1     raw       each FILE: exists, not empty, schema               -> fail fast
     TRANSFORM            rename, strip, lower, dates, delivery_days, is_late
     INCREMENT            only orders purchased after the watermark (etl_control)
+                         reviews have their own watermark (answer date): a review
+                         arrives days after its order
     GATE 2     staging   the ROWS: keys -> stop · bad rows -> quarantine
-                         items of a quarantined order too · > 1% bad -> stop
-    LOAD                 staging.orders, staging.order_items
+                         items and reviews of a quarantined order too · > 1% bad -> stop
+    LOAD                 staging.orders, staging.order_items, staging.order_reviews
                          dw.dim_customer / dim_product / dim_seller  (new ids get a key)
-                         dw.fact_order_items  (pandas merge to find every key, -1 = Unknown)
-    GATE 3     dw        the FACT before the insert: row count, SUM(price), -1 keys
+                         dw.fact_order_items, dw.fact_reviews
+                         (pandas merge to find every key, -1 = Unknown)
+    GATE 3     dw        the FACTS before the insert: row count, SUM(price), -1 keys
                          after the insert, before commit: rows really inserted -> rollback
-    WATERMARK            moves only when everything above succeeded
+    WATERMARKS           move only when everything above succeeded
 
 SQL is used only to READ the dims / watermark and to WRITE rows.
 Every lookup, check and calculation happens in pandas.
 
-One transaction for staging + dims + fact + watermark: all or nothing.
+One transaction for staging + dims + facts + watermarks: all or nothing.
 etl_log, dq_results and quarantine use a second connection (autocommit),
 so they are kept even when the load rolls back.
 
@@ -28,7 +31,7 @@ Run (from the project root):
     python scripts/etl_pipeline.py
     python scripts/etl_pipeline.py --items data/corrupted/five_bad_prices.csv
 Exit code 0 = success, 1 = failed (Airflow marks the task red).
-Re-running is safe: rows already in the fact are skipped.
+Re-running is safe: rows already in the facts are skipped.
 """
 import argparse
 import logging
@@ -58,6 +61,7 @@ FILES = {
     "products":    DATA_DIR / "olist_products_dataset.csv",
     "sellers":     DATA_DIR / "olist_sellers_dataset.csv",
     "categories":  DATA_DIR / "product_category_name_translation.csv",
+    "reviews":     DATA_DIR / "olist_order_reviews_dataset.csv",
 }
 
 # columns each raw file must have (Gate 1) and the numeric ones
@@ -73,13 +77,18 @@ REQUIRED = {
                    "product_photos_qty"],
     "sellers":    ["seller_id", "seller_zip_code_prefix", "seller_city", "seller_state"],
     "categories": ["product_category_name", "product_category_name_english"],
+    "reviews":    ["review_id", "order_id", "review_score",
+                   "review_creation_date", "review_answer_timestamp"],
 }
-NUMERIC = {"items": ["order_item_id", "price", "freight_value"]}
+NUMERIC = {"items": ["order_item_id", "price", "freight_value"],
+           "reviews": ["review_score"]}
 
 STEP_NAME = "etl_pipeline"
 CONTROL_KEY = os.getenv("CONTROL_KEY", "etl_pipeline")       # row in staging.etl_control
+REVIEW_CONTROL_KEY = f"{CONTROL_KEY}_reviews"                 # reviews have their own row
 MAX_BAD_SHARE = 0.01                                          # > 1% bad rows -> stop
 PRICE_RANGE = (0.01, 10_000)
+VALID_SCORES = {1, 2, 3, 4, 5}
 VALID_STATUSES = {"created", "approved", "invoiced", "processing",
                   "shipped", "delivered", "canceled", "unavailable"}
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"                             # 2017-10-02 10:56:33
@@ -146,6 +155,12 @@ CREATE TABLE IF NOT EXISTS staging.order_items_quarantine (
 );
 ALTER TABLE staging.order_items_quarantine
     ADD COLUMN IF NOT EXISTS shipping_limit_date TEXT;
+CREATE TABLE IF NOT EXISTS staging.order_reviews_quarantine (
+    review_id TEXT, order_id TEXT, review_score TEXT,
+    review_creation_date TEXT, review_answer_timestamp TEXT,
+    dq_reason TEXT NOT NULL, run_id UUID NOT NULL,
+    quarantined_at TIMESTAMP DEFAULT now()
+);
 """
 
 
@@ -293,6 +308,15 @@ def transform_items(raw):
     return df
 
 
+def transform_reviews(raw):
+    df = raw.rename(columns={"review_creation_date": "review_creation_ts",
+                             "review_answer_timestamp": "review_answer_ts"})
+    df = strip_text(df, ["review_id", "order_id"])
+    for c in ["review_creation_ts", "review_answer_ts"]:
+        df[c] = to_ts(df[c])
+    return df
+
+
 def transform_customers(raw):
     df = raw.rename(columns={"customer_zip_code_prefix": "zip_code_prefix",
                              "customer_city": "city", "customer_state": "state"})
@@ -321,11 +345,11 @@ def transform_products(raw, categories):
 
 
 # =====================================================================
-# INCREMENT — only orders purchased after the watermark (Week 9)
+# INCREMENT — only rows after the watermark (Week 9)
 # =====================================================================
-def read_watermark(cur):
+def read_watermark(cur, control_key):
     cur.execute("SELECT last_loaded_ts FROM staging.etl_control WHERE table_name = %s",
-                (CONTROL_KEY,))
+                (control_key,))
     row = cur.fetchone()
     return row[0] if row else None                     # first run: None -> load everything
 
@@ -339,6 +363,19 @@ def new_rows(orders, items, wm_from):
     new_items = items[items["order_id"].isin(new_orders["order_id"])]
     orphans = int((~items["order_id"].isin(orders["order_id"])).sum())
     return new_orders, new_items, orphans
+
+
+def new_watermark(ts, wm_from):
+    """Latest timestamp of the batch; no new rows -> the watermark stays."""
+    latest = ts.max()
+    return wm_from if pd.isna(latest) else latest.to_pydatetime()
+
+
+def new_review_rows(reviews, wm_from):
+    """Reviews answered after the review watermark, whenever their order was purchased."""
+    if wm_from is None:
+        return reviews
+    return reviews[reviews["review_answer_ts"] > pd.Timestamp(wm_from)]
 
 
 # =====================================================================
@@ -431,6 +468,41 @@ def gate2_staging(log_conn, run_id, orders_raw, items_raw, orders, items, dims, 
     return good_orders, good_items, n_bad
 
 
+def loaded_orders(cur, reviews, good_orders):
+    """[order_id, customer_id] of the reviewed orders: in this batch or loaded earlier."""
+    earlier = read_sql(cur, """SELECT order_id, customer_id FROM staging.orders
+                               WHERE order_id = ANY(%s)""",
+                       (list(reviews["order_id"].dropna().unique()),))
+    batch = good_orders[["order_id", "customer_id"]]
+    return pd.concat([batch, earlier.astype("string")]).drop_duplicates("order_id")
+
+
+def gate2_reviews(log_conn, run_id, reviews_raw, all_reviews, reviews, order_ids):
+    gate = "GATE 2 · staging"
+    keys = [
+        CheckResult("reviews: not_null(review_id,order_id)", "error",
+                    int(reviews[["review_id", "order_id"]].isna().any(axis=1).sum())),
+        # one review can cover several orders, so review_id alone is not unique
+        CheckResult("reviews: unique(review_id,order_id)", "error",
+                    int(reviews.duplicated(subset=["review_id", "order_id"], keep=False).sum())),
+        # warn: without this date a review never passes the watermark
+        CheckResult("reviews without a valid answer date (in the file)", "warn",
+                    int(all_reviews["review_answer_ts"].isna().sum())),
+    ]
+    bad, reason, rules = apply_rules(reviews, [
+        ("bad_score",             ~reviews["review_score"].isin(VALID_SCORES)),
+        ("invalid creation date", reviews["review_creation_ts"].isna()),
+        ("invalid answer date",   reviews["review_answer_ts"].isna()),
+        ("order not loaded",      ~reviews["order_id"].isin(order_ids)),        # cascade
+    ])
+    check(log_conn, run_id, gate, "staging.order_reviews", keys + rules)
+    limit(gate, "reviews", int(bad.sum()), len(reviews))
+    save_quarantine(log_conn, run_id, "staging.order_reviews_quarantine",
+                    reviews_raw.loc[bad[bad].index].assign(dq_reason=reason[bad]))
+    log.info(f"  quarantined: {int(bad.sum()):,} reviews")
+    return reviews[~bad], int(bad.sum())
+
+
 # =====================================================================
 # LOAD — staging (replace this batch's rows)
 # =====================================================================
@@ -439,15 +511,22 @@ STG_ORDER_COLS = ["order_id", "customer_id", "order_status", "purchase_ts", "app
                   "delivery_days", "is_late"]
 STG_ITEM_COLS = ["order_id", "order_item_id", "product_id", "seller_id", "shipping_limit_ts",
                  "price", "freight_value", "total_amount"]
+STG_REVIEW_COLS = ["review_id", "order_id", "review_score", "review_creation_ts",
+                   "review_answer_ts"]
 
 
-def load_staging(cur, good_orders, good_items):
-    """Delete this batch's orders and their items, insert them again: re-run safe."""
+def load_staging(cur, good_orders, good_items, good_reviews):
+    """Replace this batch's orders, items and reviews: re-run safe."""
     ids = list(good_orders["order_id"])
     cur.execute("DELETE FROM staging.order_items WHERE order_id = ANY(%s)", (ids,))
     cur.execute("DELETE FROM staging.orders WHERE order_id = ANY(%s)", (ids,))
     insert_df(cur, "staging.orders", good_orders[STG_ORDER_COLS])
     insert_df(cur, "staging.order_items", good_items[STG_ITEM_COLS])
+    insert_df(cur, "staging.order_reviews", good_reviews[STG_REVIEW_COLS],
+              """ON CONFLICT (review_id, order_id) DO UPDATE
+                 SET review_score = EXCLUDED.review_score,
+                     review_creation_ts = EXCLUDED.review_creation_ts,
+                     review_answer_ts = EXCLUDED.review_answer_ts""")
 
 
 # =====================================================================
@@ -498,7 +577,7 @@ def load_dims(cur, dims, good_orders, good_items):
 
 
 # =====================================================================
-# TRANSFORM — the fact table, built with pandas merge
+# TRANSFORM — the fact tables, built with pandas merge
 # =====================================================================
 def date_key(fact, lookup, ts_col, out_col):
     d = lookup.assign(full_date=pd.to_datetime(lookup["full_date"]))
@@ -524,8 +603,16 @@ def build_fact(good_orders, good_items, lookups):
                  "order_status", "price", "freight_value"]]
 
 
+def build_review_fact(good_reviews, orders, lookups):
+    fact = (good_reviews.merge(orders, on="order_id", how="left")
+                        .merge(lookups["customer"], on="customer_id", how="left"))
+    fact["customer_key"] = fact["customer_key"].fillna(-1).astype(int)
+    fact = date_key(fact, lookups["date"], "review_creation_ts", "review_date_key")
+    return fact[["review_id", "order_id", "customer_key", "review_date_key", "review_score"]]
+
+
 # =====================================================================
-# GATE 3 · dw — is the FACT right? (before and after the insert, before commit)
+# GATE 3 · dw — are the FACTS right? (before and after the insert, before commit)
 # =====================================================================
 def gate3_dw(log_conn, run_id, fact, good_items):
     """Before the insert: is the fact DataFrame right?"""
@@ -543,30 +630,39 @@ def gate3_dw(log_conn, run_id, fact, good_items):
     ])
 
 
-def gate3_reconcile(log_conn, run_id, fact, already, inserted):
+def gate3_reviews(log_conn, run_id, fact, good_reviews):
+    check(log_conn, run_id, "GATE 3 · dw", "dw.fact_reviews", [
+        CheckResult("row count: fact = good reviews", "error", abs(len(fact) - len(good_reviews))),
+        CheckResult("customer_key = -1",              "error", int((fact["customer_key"] == -1).sum())),
+        CheckResult("review_date_key = -1",           "error",
+                    int((fact["review_date_key"] == -1).sum())),
+    ])
+
+
+def gate3_reconcile(log_conn, run_id, table, fact, already, inserted):
     """After the insert, before commit: did Postgres insert what we expected?"""
-    check(log_conn, run_id, "GATE 3 · dw", "dw.fact_order_items", [
+    check(log_conn, run_id, "GATE 3 · dw", table, [
         CheckResult("inserted = fact rows - already in dw", "error",
                     abs(inserted - (len(fact) - already))),
     ])
 
 
-def load_fact(cur, fact):
+def load_fact(cur, table, key, fact):
     """Insert new fact rows; rows already in dw are skipped (re-run safe)."""
-    existing = read_sql(cur, """SELECT order_id, order_item_id FROM dw.fact_order_items
-                                WHERE order_id = ANY(%s)""", (list(fact["order_id"].unique()),))
-    already = len(fact.merge(existing, on=["order_id", "order_item_id"]))
-    inserted = insert_df(cur, "dw.fact_order_items", fact,
-                         "ON CONFLICT (order_id, order_item_id) DO NOTHING")
+    cols = ", ".join(key)
+    existing = read_sql(cur, f"SELECT {cols} FROM {table} WHERE order_id = ANY(%s)",
+                        (list(fact["order_id"].unique()),))
+    already = len(fact.merge(existing, on=key))
+    inserted = insert_df(cur, table, fact, f"ON CONFLICT ({cols}) DO NOTHING")
     return already, inserted
 
 
-def update_watermark(cur, wm_to):
+def update_watermark(cur, control_key, wm_to):
     cur.execute("UPDATE staging.etl_control SET last_loaded_ts = %s WHERE table_name = %s",
-                (wm_to, CONTROL_KEY))
+                (wm_to, control_key))
     if cur.rowcount == 0:                                          # first run
         cur.execute("INSERT INTO staging.etl_control (table_name, last_loaded_ts) VALUES (%s, %s)",
-                    (CONTROL_KEY, wm_to))
+                    (control_key, wm_to))
 
 
 # =====================================================================
@@ -583,7 +679,8 @@ def main(paths):
     try:
         with log_conn.cursor() as cur:
             cur.execute(SETUP_SQL)
-            wm_from = read_watermark(cur)
+            wm_from = read_watermark(cur, CONTROL_KEY)
+            review_wm = read_watermark(cur, REVIEW_CONTROL_KEY)
 
         # EXTRACT + GATE 1 · raw
         raw = extract(log_conn, run_id, paths)
@@ -592,44 +689,69 @@ def main(paths):
         log.info("TRANSFORM")
         orders = transform_orders(raw["orders"])
         items = transform_items(raw["items"])
+        reviews = transform_reviews(raw["reviews"])
         dims = (transform_customers(raw["customers"]),
                 transform_products(raw["products"], raw["categories"]),
                 transform_sellers(raw["sellers"]))
 
         # INCREMENT
         new_orders, new_items, orphans = new_rows(orders, items, wm_from)
-        rows_read = len(new_orders) + len(new_items)
+        new_reviews = new_review_rows(reviews, review_wm)
+        rows_read = len(new_orders) + len(new_items) + len(new_reviews)
         log.info(f"INCREMENT: watermark {wm_from} -> {len(new_orders):,} new orders, "
                  f"{len(new_items):,} items")
-        if new_orders.empty:
+        log.info(f"INCREMENT: review watermark {review_wm} -> {len(new_reviews):,} new reviews")
+        if new_orders.empty and new_reviews.empty:
             log_run(log_conn, run_id, started, "SUCCESS", 0, 0, 0, wm_from, wm_from,
-                    "nothing new after the watermark")
+                    "nothing new after the watermarks")
             log.info("===== nothing new: done =====")
             return
-        wm_to = new_orders["purchase_ts"].max().to_pydatetime()
+        wm_to = new_watermark(new_orders["purchase_ts"], wm_from)
+        review_wm_to = new_watermark(new_reviews["review_answer_ts"], review_wm)
 
         # GATE 2 · staging
         log.info("GATE 2")
         good_orders, good_items, n_bad = gate2_staging(
             log_conn, run_id, raw["orders"], raw["items"], new_orders, new_items, dims, orphans)
+        with log_conn.cursor() as cur:
+            reviewed = loaded_orders(cur, new_reviews, good_orders)
+        good_reviews, n_bad_reviews = gate2_reviews(
+            log_conn, run_id, raw["reviews"], reviews, new_reviews, reviewed["order_id"])
+        n_bad += n_bad_reviews
 
         # LOAD + GATE 3 · dw — ONE transaction
         log.info("LOAD + GATE 3")
         with conn:
             with conn.cursor() as cur:
-                load_staging(cur, good_orders, good_items)
+                load_staging(cur, good_orders, good_items, good_reviews)
                 lookups = load_dims(cur, dims, good_orders, good_items)
+
                 fact = build_fact(good_orders, good_items, lookups)
                 gate3_dw(log_conn, run_id, fact, good_items)                     # raise -> rollback
-                already, inserted = load_fact(cur, fact)
-                gate3_reconcile(log_conn, run_id, fact, already, inserted)       # raise -> rollback
-                update_watermark(cur, wm_to)
+                already, inserted = load_fact(
+                    cur, "dw.fact_order_items", ["order_id", "order_item_id"], fact)
+                gate3_reconcile(log_conn, run_id, "dw.fact_order_items",
+                                fact, already, inserted)                         # raise -> rollback
+
+                review_fact = build_review_fact(good_reviews, reviewed, lookups)
+                gate3_reviews(log_conn, run_id, review_fact, good_reviews)
+                r_already, r_inserted = load_fact(
+                    cur, "dw.fact_reviews", ["review_id", "order_id"], review_fact)
+                gate3_reconcile(log_conn, run_id, "dw.fact_reviews",
+                                review_fact, r_already, r_inserted)
+
+                update_watermark(cur, CONTROL_KEY, wm_to)
+                update_watermark(cur, REVIEW_CONTROL_KEY, review_wm_to)
         # leaving the block = COMMIT
 
-        log_run(log_conn, run_id, started, "SUCCESS", rows_read, inserted, n_bad, wm_from, wm_to,
+        log_run(log_conn, run_id, started, "SUCCESS", rows_read, inserted + r_inserted, n_bad,
+                wm_from, wm_to,
                 f"orders={len(good_orders)} items={len(good_items)} fact_inserted={inserted} "
-                f"already_in_dw={already} quarantined={n_bad}")
+                f"already_in_dw={already} reviews={len(good_reviews)} "
+                f"reviews_inserted={r_inserted} reviews_already_in_dw={r_already} "
+                f"quarantined={n_bad} review_watermark={review_wm_to}")
         log.info(f"===== SUCCESS: {inserted:,} fact rows inserted, {already:,} already in dw, "
+                 f"{r_inserted:,} reviews inserted, {r_already:,} already in dw, "
                  f"{n_bad:,} quarantined · watermark {wm_from} -> {wm_to} =====")
 
     except Exception as e:

@@ -37,7 +37,7 @@ Run everything from the project root:
 
 ```bash
 .venv/bin/python homework/week-08/week8_dw_etl.py   # creates and loads the star schema
-.venv/bin/python scripts/etl_pipeline.py            # incremental load
+.venv/bin/python scripts/etl_pipeline.py            # incremental load: orders, items, reviews
 .venv/bin/python scripts/validate.py                # validation gates
 .venv/bin/pytest
 ```
